@@ -165,7 +165,33 @@ The TD Shim metadata can be located at (TD Shim end – 0x20) byte. It is a
 |:-----|:----------------|:---------------------------------------|
 | 0    | MR.EXTEND       | If the VMM need use TDCALL [TDH.MR.EXTEND] for this section.<br/>0: Do not need TDCALL [TDH.MR.EXTEND]<br/>1: Need TDCALL [TDH.MR.EXTEND]<br/><br/>For example, BFV sets to 1. CFV/TD_HOB/TempMem/PermMem set to 0.<br/>The Payload sets 1 or 0. The  PayloadParam sets to 0. |
 | 1    | PAGE.AUG        | If the VMM need use TDCALL [TDH.MEM.PAGE.AUG] for this section.<br/>0: Use TDCALL [TDH.MEM.PAGE.ADD]<br/>1: Use TDCALL [TDH.MEM.PAGE.AUG]<br/><br/>For example, PermMem sets be 1. Others set to 0. |
-| 31:2 | Reserved        | Must be 0.                             |
+| 2    | SHARED          | Valid only for the TempMem type, must be zero for the other types.<br/>0: The GPA is private and mapped in the SEPT.<br/>1: The GPA is shared and mapped in the shared EPT. |
+| 3    | THREAD          | Valid only for the TempMem type, must be zero for the other types.<br/>0: The GPA is global, MemoryDataSize bytes are allocated.<br/>1: The GPA is allocated per thread, MemoryDataSize bytes are allocated for each thread. |
+| 31:4 | Reserved        | Must be 0.                             |
+
+For NRX metadata consumers, bits 1:0 are ignored for all section types.
+
+When SHARED and THREAD are both set, the MemoryAddress must be 2MB aligned, or
+1GB aligned when the total range (MemoryDataSize * maximum vCPU count) reaches
+1GB.
+
+Example of a TempMem section that sets both SHARED (bit 2) and THREAD (bit 3),
+i.e. Attributes = 0xC. The 0x100000 bytes are mapped as a shared GPA in the
+shared EPT, and are allocated once per thread:
+
+| Field          | Value      |
+|:---------------|:-----------|
+| DataOffset     | 0x0        |
+| RawDataSize    | 0x0        |
+| MemoryAddress  | 0x12000000 |
+| MemoryDataSize | 0x100000   |
+| Type           | 3 (TempMem)|
+| Attributes     | 0xC        |
+
+The GPA is 2MB aligned as required for this combination. With 4 threads, the
+total allocated size is 0x100000 * 4 = 0x400000. Clearing bit 3
+(Attributes = 0x4) allocates a single global 0x100000 shared region, and
+clearing bit 2 (Attributes = 0x8) makes the per thread region private.
 
 **Table 1.1-4 TDVF_SECTION.Type definition**
 
@@ -174,7 +200,7 @@ The TD Shim metadata can be located at (TD Shim end – 0x20) byte. It is a
 | 0              | BFV          | Private Memory    | PAGE.ADD + MR.EXTEND    | N/A            | MRTD              |
 | 1              | CFV          | Private Memory    | PAGE.ADD                | RTMR.EXTEND    | RTMR[0]           |
 | 2              | TD_HOB       | Private Memory    | PAGE.ADD                | RTMR.EXTEND    | RTMR[0]           |
-| 3              | TempMem      | Private Memory    | PAGE.ADD                | N/A            | N/A               |
+| 3              | TempMem      | Private or Shared Memory | PAGE.ADD         | N/A            | N/A               |
 | 4              | PermMem      | Unaccepted Memory | PAGE.AUG                | PAGE.ACCEPT    | N/A               |
 | 5              | Payload      | Private Memory    | PAGE.ADD + MR.EXTEND(o) | RTMR.EXTEND(o) | MRTD (or) RTMR[1] |
 | 6              | PayloadParam | Private Memory    | PAGE.ADD                | RTMR.EXTEND    | RTMR[1]           |
@@ -191,7 +217,9 @@ Rules for the TDVF_SECTION:
    be zero. If TD-Shim reports zero TD_HOB section, then TD-Shim shall report
    all required memory in PermMem section.
  * A TD-Shim may have zero, one or multiple TempMem. The RawDataSize of TempMem must be
-   zero.
+   zero. For NRX metadata consumers, a TempMem section may set the SHARED and/or
+   the THREAD attribute. A shared TempMem region is not TD private memory and is
+   not reported as system memory by the TD-Shim.
  * A TD-Shim may have zero, one or multiple PermMem section. The RawDataSize of
    PermMem must be zero. If a TD provides PermMem section, that means the TD
    will own the memory allocation. VMM shall allocate the permanent memory for

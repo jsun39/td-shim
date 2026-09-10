@@ -249,6 +249,224 @@ fn test_metadata_gen_with_additional_temp_mem() {
 }
 
 #[test]
+fn test_metadata_gen_temp_mem_shared_and_thread_attributes() {
+    let output_dir = tempfile::tempdir().unwrap();
+    let output_path = output_dir.path().join("metadata_output.json");
+
+    let layout = write_layout(
+        output_dir.path(),
+        r#"{
+            "TempStack": "0x20000",
+            "TempHeap": "0x20000",
+            "Payload": "0x17000",
+            "Metadata": "0x1000",
+            "Ipl": "0x16000",
+            "ResetVector": "0x8000",
+            "ImageSize": "0x70000"
+        }"#,
+    );
+
+    let mem_layout = write_memory_layout(
+        output_dir.path(),
+        r#"{
+            "TempMem": [
+                { "address": "0x10000000", "size": "0x1000", "shared": true },
+                { "address": "0x10001000", "size": "0x1000", "thread": true },
+                { "address": "0x10200000", "size": "0x1000", "shared": true, "thread": true }
+            ]
+        }"#,
+    );
+
+    let status = Command::new(bin_path())
+        .args([
+            "--layout",
+            layout.to_str().unwrap(),
+            "--memory-layout",
+            mem_layout.to_str().unwrap(),
+            "--out",
+            output_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("failed to run td-shim-metadata-gen");
+
+    assert!(status.success());
+
+    let content = std::fs::read_to_string(&output_path).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&content).unwrap();
+    let sections = parsed["Sections"].as_array().unwrap();
+    // BFV, TempMem (from layout), 3x TempMem (from memory-layout), Payload = 6
+    assert_eq!(sections.len(), 6);
+    assert_eq!(sections[1]["Attributes"], "0x0");
+    assert_eq!(sections[2]["Attributes"], "0x4");
+    assert_eq!(sections[3]["Attributes"], "0x8");
+    assert_eq!(sections[4]["Attributes"], "0xC");
+}
+
+#[test]
+fn test_metadata_gen_shared_flag_rejected_for_perm_mem() {
+    let output_dir = tempfile::tempdir().unwrap();
+    let output_path = output_dir.path().join("metadata_output.json");
+
+    let layout = write_layout(
+        output_dir.path(),
+        r#"{
+            "TempStack": "0x20000",
+            "TempHeap": "0x20000",
+            "Payload": "0x17000",
+            "Metadata": "0x1000",
+            "Ipl": "0x16000",
+            "ResetVector": "0x8000",
+            "ImageSize": "0x70000"
+        }"#,
+    );
+
+    let mem_layout = write_memory_layout(
+        output_dir.path(),
+        r#"{
+            "PermMem": [
+                { "address": "0x0", "size": "0x2000000", "shared": true }
+            ]
+        }"#,
+    );
+
+    let status = Command::new(bin_path())
+        .args([
+            "--layout",
+            layout.to_str().unwrap(),
+            "--memory-layout",
+            mem_layout.to_str().unwrap(),
+            "--out",
+            output_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("failed to run td-shim-metadata-gen");
+
+    assert!(!status.success(), "shared is only valid for TempMem");
+}
+
+#[test]
+fn test_metadata_gen_shared_thread_requires_2mb_alignment() {
+    let output_dir = tempfile::tempdir().unwrap();
+    let output_path = output_dir.path().join("metadata_output.json");
+
+    let layout = write_layout(
+        output_dir.path(),
+        r#"{
+            "TempStack": "0x20000",
+            "TempHeap": "0x20000",
+            "Payload": "0x17000",
+            "Metadata": "0x1000",
+            "Ipl": "0x16000",
+            "ResetVector": "0x8000",
+            "ImageSize": "0x70000"
+        }"#,
+    );
+
+    let mem_layout = write_memory_layout(
+        output_dir.path(),
+        r#"{
+            "TempMem": [
+                { "address": "0x10001000", "size": "0x1000", "shared": true, "thread": true }
+            ]
+        }"#,
+    );
+
+    let status = Command::new(bin_path())
+        .args([
+            "--layout",
+            layout.to_str().unwrap(),
+            "--memory-layout",
+            mem_layout.to_str().unwrap(),
+            "--out",
+            output_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("failed to run td-shim-metadata-gen");
+
+    assert!(
+        !status.success(),
+        "a shared per thread TempMem GPA must be 2MB aligned"
+    );
+}
+
+#[test]
+fn test_metadata_gen_shared_thread_requires_1gb_alignment_for_large_range() {
+    let output_dir = tempfile::tempdir().unwrap();
+    let output_path = output_dir.path().join("metadata_output.json");
+
+    let layout = write_layout(
+        output_dir.path(),
+        r#"{
+            "TempStack": "0x20000",
+            "TempHeap": "0x20000",
+            "Payload": "0x17000",
+            "Metadata": "0x1000",
+            "Ipl": "0x16000",
+            "ResetVector": "0x8000",
+            "ImageSize": "0x70000"
+        }"#,
+    );
+
+    // 0x10000000 * 4 vCPUs = 1GB total, so the GPA must be 1GB aligned.
+    let mem_layout = write_memory_layout(
+        output_dir.path(),
+        r#"{
+            "MaxVcpus": 4,
+            "TempMem": [
+                { "address": "0x20200000", "size": "0x10000000", "shared": true, "thread": true }
+            ]
+        }"#,
+    );
+
+    let status = Command::new(bin_path())
+        .args([
+            "--layout",
+            layout.to_str().unwrap(),
+            "--memory-layout",
+            mem_layout.to_str().unwrap(),
+            "--out",
+            output_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("failed to run td-shim-metadata-gen");
+
+    assert!(
+        !status.success(),
+        "a 1GB shared per thread range must be 1GB aligned"
+    );
+
+    let mem_layout = write_memory_layout(
+        output_dir.path(),
+        r#"{
+            "MaxVcpus": 4,
+            "TempMem": [
+                { "address": "0x40000000", "size": "0x10000000", "shared": true, "thread": true }
+            ]
+        }"#,
+    );
+
+    let status = Command::new(bin_path())
+        .args([
+            "--layout",
+            layout.to_str().unwrap(),
+            "--memory-layout",
+            mem_layout.to_str().unwrap(),
+            "--out",
+            output_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("failed to run td-shim-metadata-gen");
+
+    assert!(status.success(), "a 1GB aligned GPA is accepted");
+
+    let content = std::fs::read_to_string(&output_path).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&content).unwrap();
+    let sections = parsed["Sections"].as_array().unwrap();
+    assert_eq!(sections[2]["Attributes"], "0xC");
+    assert_eq!(sections[2]["MemoryAddress"], "0x40000000");
+}
+
+#[test]
 fn test_metadata_gen_overlap_detection() {
     let output_dir = tempfile::tempdir().unwrap();
     let output_path = output_dir.path().join("metadata_output.json");

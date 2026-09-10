@@ -67,6 +67,39 @@ pub const TDX_METADATA_SECTION_TYPE_STRS: [&str; TDX_METADATA_SECTION_TYPE_MAX a
 /// Attribute flags for BFV.
 pub const TDX_METADATA_ATTRIBUTES_EXTENDMR: u32 = 0x00000001;
 pub const TDX_METADATA_ATTRIBUTES_PAGE_AUG: u32 = 0x00000002;
+/// The section GPA is mapped as shared instead of private. Only valid for TempMem.
+pub const TDX_METADATA_ATTRIBUTES_SHARED: u32 = 0x00000004;
+/// The section GPA is mapped per thread instead of globally. Only valid for TempMem.
+pub const TDX_METADATA_ATTRIBUTES_THREAD: u32 = 0x00000008;
+/// Attribute bits interpreted for a TempMem section.
+pub const TDX_METADATA_ATTRIBUTES_TEMP_MEM_MASK: u32 =
+    TDX_METADATA_ATTRIBUTES_SHARED | TDX_METADATA_ATTRIBUTES_THREAD;
+/// 2MB alignment required for a shared per thread TempMem GPA.
+pub const TDX_METADATA_TEMP_MEM_ALIGNMENT_2MB: u64 = 0x20_0000;
+/// 1GB alignment required for a large shared per thread TempMem GPA.
+pub const TDX_METADATA_TEMP_MEM_ALIGNMENT_1GB: u64 = 0x4000_0000;
+
+/// Alignment required for a TempMem GPA that sets both SHARED and THREAD.
+///
+/// The mapped range spans `memory_data_size * max_vcpus`, so a total range reaching
+/// 1GB must be 1GB aligned and a smaller one must be 2MB aligned.
+pub fn temp_mem_shared_thread_alignment(memory_data_size: u64, max_vcpus: u32) -> u64 {
+    let total = memory_data_size.saturating_mul(core::cmp::max(max_vcpus, 1) as u64);
+    if total >= TDX_METADATA_TEMP_MEM_ALIGNMENT_1GB {
+        TDX_METADATA_TEMP_MEM_ALIGNMENT_1GB
+    } else {
+        TDX_METADATA_TEMP_MEM_ALIGNMENT_2MB
+    }
+}
+
+/// Attribute bits ignored by NRX metadata consumers for the other sections.
+pub const TDX_METADATA_ATTRIBUTES_NRX_IGNORED_MASK: u32 =
+    TDX_METADATA_ATTRIBUTES_EXTENDMR | TDX_METADATA_ATTRIBUTES_PAGE_AUG;
+
+#[cfg(feature = "no-metadata-checks")]
+fn nrx_non_temp_attributes_valid(attributes: u32) -> bool {
+    attributes & !TDX_METADATA_ATTRIBUTES_NRX_IGNORED_MASK == 0
+}
 
 #[repr(C)]
 #[derive(Debug, Pread, Pwrite)]
@@ -155,6 +188,31 @@ impl TdxMetadataSection {
                 core::mem::size_of::<Self>(),
             )
         }
+    }
+
+    /// The section GPA is mapped in the shared EPT.
+    pub fn is_shared(&self) -> bool {
+        self.r#type == TDX_METADATA_SECTION_TYPE_TEMP_MEM
+            && self.attributes & TDX_METADATA_ATTRIBUTES_SHARED != 0
+    }
+
+    /// The section GPA is mapped once per thread.
+    pub fn is_per_thread(&self) -> bool {
+        self.r#type == TDX_METADATA_SECTION_TYPE_TEMP_MEM
+            && self.attributes & TDX_METADATA_ATTRIBUTES_THREAD != 0
+    }
+
+    /// Alignment required for a TempMem GPA that is both shared and per thread.
+    pub fn shared_thread_alignment(&self, max_vcpus: u32) -> u64 {
+        temp_mem_shared_thread_alignment(self.memory_data_size, max_vcpus)
+    }
+
+    /// A shared per thread TempMem GPA must be 2MB or 1GB aligned.
+    pub fn is_shared_thread_alignment_valid(&self, max_vcpus: u32) -> bool {
+        if !(self.is_shared() && self.is_per_thread()) {
+            return true;
+        }
+        self.memory_address % self.shared_thread_alignment(max_vcpus) == 0
     }
 }
 
@@ -245,6 +303,10 @@ pub fn validate_sections(sections: &[TdxMetadataSection]) -> Result<(), TdxMetad
                 if section.attributes != TDX_METADATA_ATTRIBUTES_EXTENDMR {
                     return Err(TdxMetadataError::InvalidSection);
                 }
+                #[cfg(feature = "no-metadata-checks")]
+                if !nrx_non_temp_attributes_valid(section.attributes) {
+                    return Err(TdxMetadataError::InvalidSection);
+                }
                 if !check_data_memory_fields(
                     section.data_offset,
                     section.raw_data_size,
@@ -261,7 +323,12 @@ pub fn validate_sections(sections: &[TdxMetadataSection]) -> Result<(), TdxMetad
                 if section.raw_data_size == 0 {
                     return Err(TdxMetadataError::InvalidSection);
                 }
+                #[cfg(not(feature = "no-metadata-checks"))]
                 if section.attributes != 0 {
+                    return Err(TdxMetadataError::InvalidSection);
+                }
+                #[cfg(feature = "no-metadata-checks")]
+                if !nrx_non_temp_attributes_valid(section.attributes) {
                     return Err(TdxMetadataError::InvalidSection);
                 }
                 if !check_data_memory_fields(
@@ -288,7 +355,12 @@ pub fn validate_sections(sections: &[TdxMetadataSection]) -> Result<(), TdxMetad
                 if section.raw_data_size != 0 || section.data_offset != 0 {
                     return Err(TdxMetadataError::InvalidSection);
                 }
+                #[cfg(not(feature = "no-metadata-checks"))]
                 if section.attributes != 0 {
+                    return Err(TdxMetadataError::InvalidSection);
+                }
+                #[cfg(feature = "no-metadata-checks")]
+                if !nrx_non_temp_attributes_valid(section.attributes) {
                     return Err(TdxMetadataError::InvalidSection);
                 }
                 if !check_data_memory_fields(
@@ -306,7 +378,21 @@ pub fn validate_sections(sections: &[TdxMetadataSection]) -> Result<(), TdxMetad
                 if section.raw_data_size != 0 || section.data_offset != 0 {
                     return Err(TdxMetadataError::InvalidSection);
                 }
-                if section.attributes != 0 {
+                // Only SHARED and THREAD are interpreted, the other bits are MBZ.
+                #[cfg(not(feature = "no-metadata-checks"))]
+                if section.attributes & !TDX_METADATA_ATTRIBUTES_TEMP_MEM_MASK != 0 {
+                    return Err(TdxMetadataError::InvalidSection);
+                }
+                #[cfg(feature = "no-metadata-checks")]
+                if section.attributes
+                    & !(TDX_METADATA_ATTRIBUTES_TEMP_MEM_MASK
+                        | TDX_METADATA_ATTRIBUTES_NRX_IGNORED_MASK)
+                    != 0
+                {
+                    return Err(TdxMetadataError::InvalidSection);
+                }
+                // The vCPU count is unknown here, so check the minimum required alignment.
+                if !section.is_shared_thread_alignment_valid(1) {
                     return Err(TdxMetadataError::InvalidSection);
                 }
                 if !check_data_memory_fields(
@@ -336,6 +422,10 @@ pub fn validate_sections(sections: &[TdxMetadataSection]) -> Result<(), TdxMetad
                 if section.attributes != TDX_METADATA_ATTRIBUTES_PAGE_AUG {
                     return Err(TdxMetadataError::InvalidSection);
                 }
+                #[cfg(feature = "no-metadata-checks")]
+                if !nrx_non_temp_attributes_valid(section.attributes) {
+                    return Err(TdxMetadataError::InvalidSection);
+                }
                 if !check_data_memory_fields(
                     section.data_offset,
                     section.raw_data_size,
@@ -361,6 +451,10 @@ pub fn validate_sections(sections: &[TdxMetadataSection]) -> Result<(), TdxMetad
                 if section.attributes & (!TDX_METADATA_ATTRIBUTES_EXTENDMR) != 0 {
                     return Err(TdxMetadataError::InvalidSection);
                 }
+                #[cfg(feature = "no-metadata-checks")]
+                if !nrx_non_temp_attributes_valid(section.attributes) {
+                    return Err(TdxMetadataError::InvalidSection);
+                }
                 if !check_data_memory_fields(
                     section.data_offset,
                     section.raw_data_size,
@@ -381,7 +475,12 @@ pub fn validate_sections(sections: &[TdxMetadataSection]) -> Result<(), TdxMetad
                 if payload_param_cnt > 1 {
                     return Err(TdxMetadataError::InvalidSection);
                 }
+                #[cfg(not(feature = "no-metadata-checks"))]
                 if section.attributes != 0 {
+                    return Err(TdxMetadataError::InvalidSection);
+                }
+                #[cfg(feature = "no-metadata-checks")]
+                if !nrx_non_temp_attributes_valid(section.attributes) {
                     return Err(TdxMetadataError::InvalidSection);
                 }
                 if !check_data_memory_fields(
@@ -403,7 +502,12 @@ pub fn validate_sections(sections: &[TdxMetadataSection]) -> Result<(), TdxMetad
                 if td_info_cnt > 1 {
                     return Err(TdxMetadataError::InvalidSection);
                 }
+                #[cfg(not(feature = "no-metadata-checks"))]
                 if section.attributes != 0 {
+                    return Err(TdxMetadataError::InvalidSection);
+                }
+                #[cfg(feature = "no-metadata-checks")]
+                if !nrx_non_temp_attributes_valid(section.attributes) {
                     return Err(TdxMetadataError::InvalidSection);
                 }
                 if section.raw_data_size == 0 {
@@ -428,7 +532,12 @@ pub fn validate_sections(sections: &[TdxMetadataSection]) -> Result<(), TdxMetad
                 if td_params_cnt > 1 {
                     return Err(TdxMetadataError::InvalidSection);
                 }
+                #[cfg(not(feature = "no-metadata-checks"))]
                 if section.attributes != 0 {
+                    return Err(TdxMetadataError::InvalidSection);
+                }
+                #[cfg(feature = "no-metadata-checks")]
+                if !nrx_non_temp_attributes_valid(section.attributes) {
                     return Err(TdxMetadataError::InvalidSection);
                 }
                 if section.raw_data_size == 0 {
@@ -506,6 +615,13 @@ impl TdxMetadataPtr {
 mod tests {
     use super::*;
     use scroll::export::mem::size_of;
+
+    fn assert_invalid_in_strict_mode(sections: &[TdxMetadataSection]) {
+        #[cfg(not(feature = "no-metadata-checks"))]
+        assert!(!validate_sections(sections).is_ok());
+        #[cfg(feature = "no-metadata-checks")]
+        assert!(validate_sections(sections).is_ok());
+    }
 
     #[test]
     fn ensure_data_struct_size() {
@@ -700,7 +816,7 @@ mod tests {
         sections[0].raw_data_size = 0xf7e000;
         // section.attributes != TDX_METADATA_ATTRIBUTES_EXTENDMR
         sections[0].attributes = 0;
-        assert!(!validate_sections(&sections).is_ok());
+        assert_invalid_in_strict_mode(&sections);
         sections[0].attributes = TDX_METADATA_ATTRIBUTES_EXTENDMR;
         // memory_data_size < raw_data_size
         sections[0].memory_data_size = sections[0].raw_data_size as u64 - 1;
@@ -730,6 +846,8 @@ mod tests {
         sections[1].raw_data_size = 0x40000;
         // section.attributes != 0
         sections[1].attributes = 1;
+        assert_invalid_in_strict_mode(&sections);
+        sections[1].attributes = TDX_METADATA_ATTRIBUTES_SHARED;
         assert!(!validate_sections(&sections).is_ok());
         sections[1].attributes = 0;
         // memory_data_size < raw_data_size
@@ -762,6 +880,8 @@ mod tests {
         sections[2].data_offset = 0;
         // section.attributes != 0
         sections[2].attributes = 1;
+        assert_invalid_in_strict_mode(&sections);
+        sections[2].attributes = TDX_METADATA_ATTRIBUTES_THREAD;
         assert!(!validate_sections(&sections).is_ok());
         sections[2].attributes = 0;
         // memory_address is not 4K align
@@ -784,9 +904,43 @@ mod tests {
         sections[3].data_offset = 1;
         assert!(!validate_sections(&sections).is_ok());
         sections[3].data_offset = 0;
-        // section.attributes != 0
+        // Bits 1:0 are MBZ, but ignored by NRX metadata consumers
         sections[3].attributes = 1;
+        assert_invalid_in_strict_mode(&sections);
+        sections[3].attributes = 2;
+        assert_invalid_in_strict_mode(&sections);
+        // section.attributes has a reserved bit set
+        sections[3].attributes = 0x10;
         assert!(!validate_sections(&sections).is_ok());
+        // SHARED and THREAD are valid for TempMem
+        sections[3].attributes = TDX_METADATA_ATTRIBUTES_SHARED;
+        assert!(validate_sections(&sections).is_ok());
+        assert!(sections[3].is_shared());
+        assert!(!sections[3].is_per_thread());
+        sections[3].attributes = TDX_METADATA_ATTRIBUTES_THREAD;
+        assert!(validate_sections(&sections).is_ok());
+        assert!(!sections[3].is_shared());
+        assert!(sections[3].is_per_thread());
+        // SHARED | THREAD requires a 2MB or 1GB aligned GPA
+        sections[3].attributes = TDX_METADATA_ATTRIBUTES_SHARED | TDX_METADATA_ATTRIBUTES_THREAD;
+        assert!(!validate_sections(&sections).is_ok());
+        sections[3].memory_address = 0xFF00_0000;
+        assert!(validate_sections(&sections).is_ok());
+        assert_eq!(
+            sections[3].shared_thread_alignment(1),
+            TDX_METADATA_TEMP_MEM_ALIGNMENT_2MB
+        );
+        // a total range of 1GB or more must be 1GB aligned
+        sections[3].memory_data_size = 0x1000_0000;
+        assert_eq!(
+            sections[3].shared_thread_alignment(4),
+            TDX_METADATA_TEMP_MEM_ALIGNMENT_1GB
+        );
+        assert!(!sections[3].is_shared_thread_alignment_valid(4));
+        sections[3].memory_address = 0xC000_0000;
+        assert!(sections[3].is_shared_thread_alignment_valid(4));
+        sections[3].memory_data_size = 0x1000;
+        sections[3].memory_address = 0xFF04_0000;
         sections[3].attributes = 0;
         // memory_address is not 4K align
         sections[3].memory_address += 1;
@@ -809,8 +963,10 @@ mod tests {
         sections[2].data_offset = 0;
         // section.attributes != 2
         sections[2].attributes = 0;
-        assert!(!validate_sections(&sections).is_ok());
+        assert_invalid_in_strict_mode(&sections);
         sections[2].attributes = TDX_METADATA_ATTRIBUTES_EXTENDMR;
+        assert_invalid_in_strict_mode(&sections);
+        sections[2].attributes = TDX_METADATA_ATTRIBUTES_SHARED;
         assert!(!validate_sections(&sections).is_ok());
         sections[2].attributes = TDX_METADATA_ATTRIBUTES_PAGE_AUG;
         // memory_address is not 4K align
@@ -842,6 +998,8 @@ mod tests {
         assert!(validate_sections(&sections).is_ok());
         // section.attributes != 0 or 1
         sections[4].attributes = 2;
+        assert_invalid_in_strict_mode(&sections);
+        sections[4].attributes = TDX_METADATA_ATTRIBUTES_SHARED;
         assert!(!validate_sections(&sections).is_ok());
         sections[4].attributes = 0;
         // raw_data_size == 0 but data_offset != 0
@@ -863,6 +1021,8 @@ mod tests {
         sections[5].r#type = TDX_METADATA_SECTION_TYPE_PAYLOAD_PARAM;
         // section.attributes != 0
         sections[5].attributes = 1;
+        assert_invalid_in_strict_mode(&sections);
+        sections[5].attributes = TDX_METADATA_ATTRIBUTES_THREAD;
         assert!(!validate_sections(&sections).is_ok());
         sections[5].attributes = 0;
         // memory_address is not 4K align

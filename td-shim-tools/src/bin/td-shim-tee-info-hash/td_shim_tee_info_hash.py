@@ -34,6 +34,8 @@ OVMF_TABLE_FOOTER_GUID_OFFSET = 0x30
 TDX_METADATA_SIGNATURE = 0x46564454
 TDX_METADATA_ATTRIBUTES_EXTEND_MEM_PAGE_ADD = 0x2
 TDX_METADATA_ATTRIBUTES_EXTENDMR = 0x00000001
+TDX_METADATA_ATTRIBUTES_SHARED = 0x00000004
+TDX_METADATA_SECTION_TYPE_TEMP_MEM = 3
 TDX_METADATA_SECTION_TYPE_TD_INFO = 7
 TDX_METADATA_SECTION_TYPE_MAX = 9
 
@@ -247,6 +249,11 @@ def build_mrtd(image_file: BinaryIO, image_size: int) -> bytes:
 
         if sec.type >= TDX_METADATA_SECTION_TYPE_MAX:
             raise ValueError("Invalid type value!")
+
+        # A shared TempMem section is mapped in the shared EPT and is not measured.
+        if (sec.type == TDX_METADATA_SECTION_TYPE_TEMP_MEM and
+                sec.attributes & TDX_METADATA_ATTRIBUTES_SHARED != 0):
+            continue
 
         nr_pages = sec.memory_data_size // PAGE_SIZE
 

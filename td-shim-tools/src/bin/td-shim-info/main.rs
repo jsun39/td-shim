@@ -13,7 +13,8 @@ use std::process;
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use td_shim_interface::metadata::{
-    TdxMetadataSection, TDX_METADATA_SECTION_TYPE_TD_INFO, TDX_METADATA_SECTION_TYPE_TD_PARAMS,
+    TdxMetadataSection, TDX_METADATA_ATTRIBUTES_EXTENDMR, TDX_METADATA_ATTRIBUTES_PAGE_AUG,
+    TDX_METADATA_SECTION_TYPE_TD_INFO, TDX_METADATA_SECTION_TYPE_TD_PARAMS,
 };
 use td_shim_tools::image::{Image, ParsedMetadata};
 
@@ -201,7 +202,33 @@ fn print_metadata(meta: &ParsedMetadata) {
         println!("      Raw Data Size  : 0x{:08X}", section.raw_data_size);
         println!("      Memory Address : 0x{:016X}", section.memory_address);
         println!("      Memory Size    : 0x{:016X}", section.memory_data_size);
-        println!("      Attributes     : 0x{:08X}", section.attributes);
+        println!(
+            "      Attributes     : 0x{:08X}{}",
+            section.attributes,
+            format_attributes(section)
+        );
+    }
+}
+
+fn format_attributes(section: &TdxMetadataSection) -> String {
+    let mut flags = Vec::new();
+    if section.attributes & TDX_METADATA_ATTRIBUTES_EXTENDMR != 0 {
+        flags.push("MR.EXTEND");
+    }
+    if section.attributes & TDX_METADATA_ATTRIBUTES_PAGE_AUG != 0 {
+        flags.push("PAGE.AUG");
+    }
+    if section.is_shared() {
+        flags.push("SHARED");
+    }
+    if section.is_per_thread() {
+        flags.push("THREAD");
+    }
+
+    if flags.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", flags.join(" | "))
     }
 }
 

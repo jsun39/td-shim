@@ -26,7 +26,7 @@ NRX builds use the following feature flags to strip unnecessary sections:
 - `no-mailbox` — removes Mailbox section
 - `no-tdvmcall` — disables TDVMCALL interface
 - `no-tdaccept` — disables TD memory acceptance (VMM handles via PAGE_AUG)
-- `no-metadata-checks` — disables attribute validation (attributes are zeroed)
+- `no-metadata-checks` — disables the strict attribute validation (bits 1:0 are ignored)
 
 > **Note:** These feature flags are subject to change and may be unified under a
 > single `nrx` feature flag in the future.
@@ -249,13 +249,40 @@ cargo run -p td-shim-tools --bin td-shim-metadata-gen -- \
         { "address": "0x0", "size": "0x2000000" }
     ],
     "TempMem": [
-        { "address": "0x10000000", "size": "0x1000000" }
+        { "address": "0x10000000", "size": "0x1000000" },
+        { "address": "0x11000000", "size": "0x100000", "shared": true },
+        { "address": "0x12000000", "size": "0x100000", "thread": true }
     ]
 }
 ```
 
 Both arrays are optional. Each entry specifies a guest physical address range.
 Multiple regions of the same type are supported. Sizes are u64 (supports >4GB).
+
+`TempMem` entries accept two optional boolean flags, which map to the section
+attribute bits 2 and 3:
+
+| Flag | Attribute bit | Effect |
+|---|---|---|
+| `shared` | 2 (`SHARED`) | The GPA is mapped in the shared EPT instead of the SEPT |
+| `thread` | 3 (`THREAD`) | The GPA is allocated per thread; total size is `size * num_threads` |
+
+Both flags are only valid for `TempMem`; setting them on a `PermMem` entry is
+an error.
+Bits 0 and 1 are ignored by NRX metadata consumers for all section types.
+
+When a region sets both flags, its `address` must be 2MB aligned, or 1GB aligned
+when `size * MaxVcpus` reaches 1GB. The optional top level `"MaxVcpus"` field
+(default `1`) provides the maximum vCPU count used for that check:
+
+```json
+{
+    "MaxVcpus": 4,
+    "TempMem": [
+        { "address": "0x40000000", "size": "0x10000000", "shared": true, "thread": true }
+    ]
+}
+```
 
 A sample is available at `td-shim-tools/etc/sample_nrx_physical_memory.json`.
 
@@ -332,7 +359,7 @@ blobs) without rebuilding from source.
 
 | Subcommand | Purpose |
 |------------|---------|
-| `tdx-metadata` | Overwrite the TDX metadata signature and zero section attributes |
+| `tdx-metadata` | Overwrite the TDX metadata signature and clear the ignored section attributes (TempMem keeps SHARED/THREAD) |
 | `td-params` | Write the TD_PARAMS section from a JSON description |
 | `td-info` | Write a TD_INFO header (GUID + version + SVN) and payload blob |
 
@@ -348,7 +375,8 @@ Patching a linked td-shim image for NRX deployment (metadata signature,
 TD parameters, and TD_INFO):
 
 ```bash
-# Set NRX signature (0x58524E5F = "_NRX") and zero attributes
+# Set NRX signature (0x58524E5F = "_NRX") and clear the ignored attributes
+# TempMem sections keep their SHARED and THREAD bits
 cargo run -p td-shim-tools --bin td-shim-patch -- tdx-metadata \
     --in target/release/final.bin \
     --out target/release/final.bin \

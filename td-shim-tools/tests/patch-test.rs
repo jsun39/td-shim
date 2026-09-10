@@ -35,6 +35,7 @@ const TDX_METADATA_GUID: [u8; 16] = [
 ];
 
 const TDX_METADATA_SIGNATURE: u32 = 0x46564454; // 'TDVF'
+const TDX_METADATA_SECTION_TYPE_TEMP_MEM: u32 = 3;
 const TDX_METADATA_SECTION_TYPE_TD_INFO: u32 = 7;
 const TDX_METADATA_SECTION_TYPE_TD_PARAMS: u32 = 8;
 
@@ -190,6 +191,50 @@ fn test_patch_metadata_patches_signature_and_zeros_attributes() {
         scroll::Pread::pread_with(&patched[..], sections_start + 32 + 28, scroll::LE).unwrap();
     assert_eq!(attr0, 0, "section 0 attributes should be zeroed");
     assert_eq!(attr1, 0, "section 1 attributes should be zeroed");
+}
+
+#[test]
+fn test_patch_metadata_preserves_temp_mem_shared_and_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let input_path = dir.path().join("input.bin");
+    let output_path = dir.path().join("output.bin");
+
+    // Turn section 1 into a TempMem section with MR.EXTEND | SHARED | THREAD.
+    let mut image = build_test_image();
+    let descriptor_offset: usize = 3952;
+    let sections_start = descriptor_offset + 16;
+    let s1 = sections_start + 32;
+    image
+        .pwrite_with(TDX_METADATA_SECTION_TYPE_TEMP_MEM, s1 + 24, scroll::LE)
+        .unwrap();
+    image.pwrite_with(0xDu32, s1 + 28, scroll::LE).unwrap();
+    std::fs::write(&input_path, image).unwrap();
+
+    let status = Command::new(bin_path())
+        .args([
+            "tdx-metadata",
+            "--in",
+            input_path.to_str().unwrap(),
+            "--out",
+            output_path.to_str().unwrap(),
+            "--signature",
+            "0x58524e5f",
+        ])
+        .status()
+        .expect("failed to run td-shim-patch tdx-metadata");
+
+    assert!(status.success());
+
+    let patched = std::fs::read(&output_path).unwrap();
+    let attr0: u32 =
+        scroll::Pread::pread_with(&patched[..], sections_start + 28, scroll::LE).unwrap();
+    let attr1: u32 = scroll::Pread::pread_with(&patched[..], s1 + 28, scroll::LE).unwrap();
+
+    assert_eq!(attr0, 0, "non-TempMem attributes should be cleared");
+    assert_eq!(
+        attr1, 0xC,
+        "TempMem should keep SHARED | THREAD and drop bits 1:0"
+    );
 }
 
 #[test]

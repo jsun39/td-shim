@@ -238,6 +238,12 @@ impl<'a> BootTimeDynamic<'a> {
                 | TDX_METADATA_SECTION_TYPE_PERM_MEM
                 | TDX_METADATA_SECTION_TYPE_PAYLOAD
                 | TDX_METADATA_SECTION_TYPE_PAYLOAD_PARAM => {
+                    // A shared TempMem region is mapped in the shared EPT and is not
+                    // part of the TD private memory.
+                    if section.is_shared() {
+                        continue;
+                    }
+
                     let resource_type = if section.r#type == TDX_METADATA_SECTION_TYPE_PERM_MEM {
                         RESOURCE_MEMORY_UNACCEPTED
                     } else {

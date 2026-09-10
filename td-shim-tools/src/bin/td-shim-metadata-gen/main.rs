@@ -12,6 +12,10 @@
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::path::PathBuf;
+use td_shim_interface::metadata::{
+    temp_mem_shared_thread_alignment, TDX_METADATA_ATTRIBUTES_SHARED,
+    TDX_METADATA_ATTRIBUTES_THREAD,
+};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -60,6 +64,10 @@ fn show_help() {
     println!("The tool reads the image layout JSON, computes section offsets, and emits");
     println!("metadata for BFV, TempMem, Payload, and optionally TdParams/TdInfo.");
     println!("When --memory-layout is provided, PermMem sections are included.");
+    println!("TempMem regions accept the optional boolean flags 'shared' (map the GPA in");
+    println!("the shared EPT) and 'thread' (allocate the GPA per thread).");
+    println!("A region setting both flags must be 2MB aligned, or 1GB aligned when");
+    println!("size * 'MaxVcpus' reaches 1GB. 'MaxVcpus' defaults to 1.");
 }
 
 /// Parse a hex string like "0x20000" into u32.
@@ -78,6 +86,23 @@ fn parse_hex_u64(s: &str) -> Result<u64> {
 struct MemoryRegion {
     address: u64,
     size: u64,
+    /// TempMem only: map the GPA as shared instead of private.
+    shared: bool,
+    /// TempMem only: allocate the GPA per thread instead of globally.
+    thread: bool,
+}
+
+impl MemoryRegion {
+    fn temp_mem_attributes(&self) -> u32 {
+        let mut attributes = 0;
+        if self.shared {
+            attributes |= TDX_METADATA_ATTRIBUTES_SHARED;
+        }
+        if self.thread {
+            attributes |= TDX_METADATA_ATTRIBUTES_THREAD;
+        }
+        attributes
+    }
 }
 
 /// Parsed memory layout with PermMem and additional TempMem regions.
@@ -104,9 +129,25 @@ fn parse_memory_layout(path: &PathBuf) -> Result<MemoryLayoutConfig> {
                     let size_str = entry["size"]
                         .as_str()
                         .with_context(|| format!("{key} entry missing 'size'"))?;
+                    let parse_flag = |name: &str| -> Result<bool> {
+                        match entry.get(name) {
+                            None => Ok(false),
+                            Some(v) => {
+                                let flag = v.as_bool().with_context(|| {
+                                    format!("{key} entry '{name}' must be a boolean")
+                                })?;
+                                if flag && key != "TempMem" {
+                                    anyhow::bail!("'{name}' is only supported for TempMem regions");
+                                }
+                                Ok(flag)
+                            }
+                        }
+                    };
                     regions.push(MemoryRegion {
                         address: parse_hex_u64(addr_str)?,
                         size: parse_hex_u64(size_str)?,
+                        shared: parse_flag("shared")?,
+                        thread: parse_flag("thread")?,
                     });
                 }
                 Ok(regions)
@@ -115,9 +156,34 @@ fn parse_memory_layout(path: &PathBuf) -> Result<MemoryLayoutConfig> {
         }
     };
 
+    let max_vcpus = match json.get("MaxVcpus") {
+        None => 1,
+        Some(v) => v
+            .as_u64()
+            .filter(|n| *n > 0 && *n <= u32::MAX as u64)
+            .context("'MaxVcpus' must be a positive integer")? as u32,
+    };
+
+    let temp_mem = parse_regions("TempMem")?;
+    for region in &temp_mem {
+        if region.shared && region.thread {
+            let alignment = temp_mem_shared_thread_alignment(region.size, max_vcpus);
+            if region.address % alignment != 0 {
+                anyhow::bail!(
+                    "TempMem region 0x{:X} with 'shared' and 'thread' must be 0x{:X} aligned \
+                     (total size 0x{:X} for {} vCPUs)",
+                    region.address,
+                    alignment,
+                    region.size.saturating_mul(max_vcpus as u64),
+                    max_vcpus
+                );
+            }
+        }
+    }
+
     Ok(MemoryLayoutConfig {
         perm_mem: parse_regions("PermMem")?,
-        temp_mem: parse_regions("TempMem")?,
+        temp_mem,
     })
 }
 
@@ -240,7 +306,7 @@ fn generate_from_layout(
         if region.size > 0 {
             sections.push(SectionConfig {
                 r#type: "TempMem".to_string(),
-                attributes: "0x0".to_string(),
+                attributes: format!("0x{:X}", region.temp_mem_attributes()),
                 data_offset: "0x0".to_string(),
                 raw_data_size: "0x0".to_string(),
                 memory_address: format!("0x{:X}", region.address),

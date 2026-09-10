@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 
-//! Patches the TDX metadata signature in a td-shim firmware image and zeros
-//! all section attributes. This is used to re-sign images for alternative
-//! metadata consumers (e.g., NRX).
+//! Patches the TDX metadata signature in a td-shim firmware image and clears the
+//! section attributes that the new consumer ignores. This is used to re-sign images
+//! for alternative metadata consumers (e.g., NRX).
 
 use std::mem::size_of;
 use std::path::PathBuf;
@@ -12,7 +12,8 @@ use std::path::PathBuf;
 use anyhow::Result;
 use scroll::Pwrite;
 use td_shim_interface::metadata::{
-    TdxMetadataSection, TDX_METADATA_DESCRIPTOR_LEN, TDX_METADATA_SECTION_LEN,
+    TdxMetadataSection, TDX_METADATA_ATTRIBUTES_TEMP_MEM_MASK, TDX_METADATA_DESCRIPTOR_LEN,
+    TDX_METADATA_SECTION_LEN, TDX_METADATA_SECTION_TYPE_TEMP_MEM,
 };
 use td_shim_tools::image::{Image, ParsedMetadata};
 
@@ -46,21 +47,32 @@ fn patch_metadata(args: &Args) -> Result<()> {
 
     println!("  New signature: 0x{:08x}", args.signature);
 
-    // Zero all section attributes
+    // Clear the attribute bits the new consumer ignores. TempMem keeps SHARED and
+    // THREAD because they select the mapping of the section.
     let sections_start = desc_off + TDX_METADATA_DESCRIPTOR_LEN as usize;
-    for i in 0..metadata.sections.len() {
+    let mut preserved = 0;
+    for (i, section) in metadata.sections.iter().enumerate() {
+        let attributes = if section.r#type == TDX_METADATA_SECTION_TYPE_TEMP_MEM {
+            section.attributes & TDX_METADATA_ATTRIBUTES_TEMP_MEM_MASK
+        } else {
+            0
+        };
+        if attributes != 0 {
+            preserved += 1;
+        }
         let section_off = sections_start + i * TDX_METADATA_SECTION_LEN as usize;
         // attributes is the last u32 in TdxMetadataSection (offset 28 within the section)
         let attr_off = section_off + size_of::<TdxMetadataSection>() - size_of::<u32>();
         image
             .binary
-            .pwrite_with(0u32, attr_off, scroll::LE)
-            .map_err(|e| anyhow::anyhow!("failed to zero attributes for section {i}: {e}"))?;
+            .pwrite_with(attributes, attr_off, scroll::LE)
+            .map_err(|e| anyhow::anyhow!("failed to patch attributes for section {i}: {e}"))?;
     }
 
     println!(
-        "  Zeroed attributes for all {} sections",
-        metadata.sections.len()
+        "  Cleared attributes for {} sections ({} TempMem section(s) kept SHARED/THREAD)",
+        metadata.sections.len(),
+        preserved
     );
 
     image.write(&args.output)?;
@@ -72,7 +84,8 @@ fn patch_metadata(args: &Args) -> Result<()> {
 fn show_help() {
     eprintln!("td-shim-patch tdx-metadata");
     eprintln!();
-    eprintln!("Patches TDX metadata signature and zeros section attributes.");
+    eprintln!("Patches TDX metadata signature and clears the ignored section attributes.");
+    eprintln!("TempMem sections keep their SHARED and THREAD attributes.");
     eprintln!();
     eprintln!("Usage:");
     eprintln!("    --in <path>          Input firmware image (required).");

@@ -324,6 +324,11 @@ impl TdInfoStruct {
                 panic!("Invalid type value!\n");
             }
 
+            // A shared TempMem section is mapped in the shared EPT and is not measured.
+            if sec.is_shared() {
+                continue;
+            }
+
             raw_image_file
                 .seek(SeekFrom::Start(sec.data_offset as u64))
                 .expect("Seek cursor to sec.data_offset");
