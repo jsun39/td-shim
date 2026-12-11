@@ -267,7 +267,8 @@ impl TdxMetadataSection {
         if !self.is_per_thread() {
             return true;
         }
-        self.memory_address % self.thread_alignment(max_vcpus) == 0
+        self.memory_address
+            .is_multiple_of(self.thread_alignment(max_vcpus))
     }
 
     #[cfg(feature = "nrx-support")]
