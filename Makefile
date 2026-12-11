@@ -38,7 +38,7 @@ full-build: lib-build build integration-build
 
 full-check: lib-check check integration-check
 
-full-test: lib-test test integration-test afl-test libfuzzer-test
+full-test: lib-test test nrx-test integration-test afl-test libfuzzer-test
 
 full-clean: lib-clean clean integration-clean clean-subdir-devtools
 
@@ -77,6 +77,12 @@ lib-check: $(LIB_CRATES:%=check-%)
 lib-test: $(LIB_CRATES:%=test-%)
 
 lib-clean: $(LIB_CRATES:%=clean-%)
+
+# Tests that are only built with the `nrx-support` feature
+nrx-test:
+	${CARGO} +${STABLE_TOOLCHAIN} test -p td-shim-interface --features nrx-support ${BUILD_TYPE_FLAG}
+	${CARGO} +${STABLE_TOOLCHAIN} test -p td-shim-interface --features nrx-support,no-metadata-checks ${BUILD_TYPE_FLAG}
+	${CARGO} +${STABLE_TOOLCHAIN} test -p td-shim-tools --features nrx-support ${BUILD_TYPE_FLAG}
 
 # Targets for integration test crates
 integration-build: $(TEST_CRATES:%=integration-build-%)

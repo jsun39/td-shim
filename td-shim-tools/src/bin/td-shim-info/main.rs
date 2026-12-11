@@ -218,9 +218,11 @@ fn format_attributes(section: &TdxMetadataSection) -> String {
     if section.attributes & TDX_METADATA_ATTRIBUTES_PAGE_AUG != 0 {
         flags.push("PAGE.AUG");
     }
+    #[cfg(feature = "nrx-support")]
     if section.is_shared() {
         flags.push("SHARED");
     }
+    #[cfg(feature = "nrx-support")]
     if section.is_per_thread() {
         flags.push("THREAD");
     }

@@ -17,8 +17,9 @@ td-shim-patch <subcommand> [options]
 ### `tdx-metadata`
 
 Patches the TDX metadata signature and clears the section attributes that the new
-consumer ignores. `TempMem` sections keep their `SHARED` (bit 2) and `THREAD`
-(bit 3) attributes, since those select how the section is mapped.
+consumer ignores. With `--features nrx-support`, `TempMem` sections keep their
+`SHARED` (bit 2) and `THREAD` (bit 3) attributes, since those select how the
+section is mapped; without it all attributes are zeroed.
 
 ```
 td-shim-patch tdx-metadata --in <image> --out <image> --signature <hex>

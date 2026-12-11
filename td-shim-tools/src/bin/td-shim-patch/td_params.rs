@@ -10,6 +10,10 @@ use std::path::PathBuf;
 
 use anyhow::{ensure, Context, Result};
 use td_shim_interface::metadata::TDX_METADATA_SECTION_TYPE_TD_PARAMS;
+#[cfg(feature = "nrx-support")]
+use td_shim_interface::metadata::{
+    temp_mem_shared_gpa_valid, TdxMetadataSection, TDX_METADATA_TEMP_MEM_MAX_THREADS,
+};
 use td_shim_tools::image::{Image, ParsedMetadata};
 
 /// TD_PARAMS is exactly 1024 bytes (as defined in TDX Module spec).
@@ -49,6 +53,9 @@ fn patch_params(args: &Args) -> Result<()> {
     let td_params: serde_json::Value = serde_json::from_str(&json_content)
         .with_context(|| format!("failed to parse {}", args.tdparams_json.display()))?;
 
+    #[cfg(feature = "nrx-support")]
+    validate_temp_mem_with_td_params(&metadata.sections, &td_params)?;
+
     // Serialize the TD_PARAMS fields into the binary region.
     // We expect the JSON to contain hex-string fields that map to the TD_PARAMS structure.
     let params_bytes = serialize_td_params(&td_params)?;
@@ -64,6 +71,57 @@ fn patch_params(args: &Args) -> Result<()> {
 
     image.write(&args.output)?;
     println!("Patched image written to: {}", args.output.display());
+
+    Ok(())
+}
+
+#[cfg(feature = "nrx-support")]
+fn validate_temp_mem_with_td_params(
+    sections: &[TdxMetadataSection],
+    td_params: &serde_json::Value,
+) -> Result<()> {
+    let max_vcpus = parse_json_u16(td_params, "maxvcpus")? as u32;
+    let config_flags = parse_json_u64(td_params, "configflags")?;
+    let gpaw: u8 = if config_flags & 1 != 0 { 52 } else { 48 };
+
+    for section in sections {
+        if !(section.is_shared() || section.is_per_thread()) {
+            continue;
+        }
+        ensure!(
+            section.is_thread_count_valid(max_vcpus),
+            "TempMem section 0x{:X} with SHARED or THREAD is restricted to 1..={} threads \
+             (got maxvcpus={})",
+            section.memory_address,
+            TDX_METADATA_TEMP_MEM_MAX_THREADS,
+            max_vcpus
+        );
+        let total_size = if section.is_per_thread() {
+            section.memory_data_size.saturating_mul(max_vcpus as u64)
+        } else {
+            section.memory_data_size
+        };
+        if section.is_shared() {
+            ensure!(
+                temp_mem_shared_gpa_valid(section.memory_address, total_size, Some(gpaw)),
+                "Shared TempMem section 0x{:X} (total size 0x{:X}) does not have the {gpaw}-bit \
+                 GPAW shared bit set",
+                section.memory_address,
+                total_size
+            );
+        }
+        if section.is_per_thread() {
+            ensure!(
+                section.is_thread_alignment_valid(max_vcpus),
+                "Per-thread TempMem section 0x{:X} must be 0x{:X} aligned \
+                 (total size 0x{:X} for {} vCPUs)",
+                section.memory_address,
+                section.thread_alignment(max_vcpus),
+                total_size,
+                max_vcpus
+            );
+        }
+    }
 
     Ok(())
 }

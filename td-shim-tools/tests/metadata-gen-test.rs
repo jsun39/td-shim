@@ -249,6 +249,7 @@ fn test_metadata_gen_with_additional_temp_mem() {
 }
 
 #[test]
+#[cfg(feature = "nrx-support")]
 fn test_metadata_gen_temp_mem_shared_and_thread_attributes() {
     let output_dir = tempfile::tempdir().unwrap();
     let output_path = output_dir.path().join("metadata_output.json");
@@ -270,9 +271,9 @@ fn test_metadata_gen_temp_mem_shared_and_thread_attributes() {
         output_dir.path(),
         r#"{
             "TempMem": [
-                { "address": "0x10000000", "size": "0x1000", "shared": true },
-                { "address": "0x10001000", "size": "0x1000", "thread": true },
-                { "address": "0x10200000", "size": "0x1000", "shared": true, "thread": true }
+                { "address": "0x800010000000", "size": "0x1000", "shared": true },
+                { "address": "0x10200000", "size": "0x1000", "thread": true },
+                { "address": "0x800010200000", "size": "0x1000", "shared": true, "thread": true }
             ]
         }"#,
     );
@@ -303,6 +304,7 @@ fn test_metadata_gen_temp_mem_shared_and_thread_attributes() {
 }
 
 #[test]
+#[cfg(feature = "nrx-support")]
 fn test_metadata_gen_shared_flag_rejected_for_perm_mem() {
     let output_dir = tempfile::tempdir().unwrap();
     let output_path = output_dir.path().join("metadata_output.json");
@@ -345,7 +347,8 @@ fn test_metadata_gen_shared_flag_rejected_for_perm_mem() {
 }
 
 #[test]
-fn test_metadata_gen_shared_thread_requires_2mb_alignment() {
+#[cfg(feature = "nrx-support")]
+fn test_metadata_gen_per_thread_requires_2mb_alignment() {
     let output_dir = tempfile::tempdir().unwrap();
     let output_path = output_dir.path().join("metadata_output.json");
 
@@ -362,11 +365,12 @@ fn test_metadata_gen_shared_thread_requires_2mb_alignment() {
         }"#,
     );
 
+    // Per-Thread Private TempMem must be 2MB aligned.
     let mem_layout = write_memory_layout(
         output_dir.path(),
         r#"{
             "TempMem": [
-                { "address": "0x10001000", "size": "0x1000", "shared": true, "thread": true }
+                { "address": "0x10001000", "size": "0x1000", "thread": true }
             ]
         }"#,
     );
@@ -385,12 +389,40 @@ fn test_metadata_gen_shared_thread_requires_2mb_alignment() {
 
     assert!(
         !status.success(),
-        "a shared per thread TempMem GPA must be 2MB aligned"
+        "a private per-thread TempMem GPA must be 2MB aligned"
+    );
+
+    // Per-Thread Shared TempMem must also be 2MB aligned.
+    let mem_layout = write_memory_layout(
+        output_dir.path(),
+        r#"{
+            "TempMem": [
+                { "address": "0x800010001000", "size": "0x1000", "shared": true, "thread": true }
+            ]
+        }"#,
+    );
+
+    let status = Command::new(bin_path())
+        .args([
+            "--layout",
+            layout.to_str().unwrap(),
+            "--memory-layout",
+            mem_layout.to_str().unwrap(),
+            "--out",
+            output_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("failed to run td-shim-metadata-gen");
+
+    assert!(
+        !status.success(),
+        "a shared per-thread TempMem GPA must be 2MB aligned"
     );
 }
 
 #[test]
-fn test_metadata_gen_shared_thread_requires_1gb_alignment_for_large_range() {
+#[cfg(feature = "nrx-support")]
+fn test_metadata_gen_per_thread_requires_1gb_alignment_for_large_range() {
     let output_dir = tempfile::tempdir().unwrap();
     let output_path = output_dir.path().join("metadata_output.json");
 
@@ -407,13 +439,13 @@ fn test_metadata_gen_shared_thread_requires_1gb_alignment_for_large_range() {
         }"#,
     );
 
-    // 0x10000000 * 4 vCPUs = 1GB total, so the GPA must be 1GB aligned.
+    // Private per-thread: 0x10000000 * 4 vCPUs = 1GB total, so the GPA must be 1GB aligned.
     let mem_layout = write_memory_layout(
         output_dir.path(),
         r#"{
             "MaxVcpus": 4,
             "TempMem": [
-                { "address": "0x20200000", "size": "0x10000000", "shared": true, "thread": true }
+                { "address": "0x20200000", "size": "0x10000000", "thread": true }
             ]
         }"#,
     );
@@ -432,7 +464,7 @@ fn test_metadata_gen_shared_thread_requires_1gb_alignment_for_large_range() {
 
     assert!(
         !status.success(),
-        "a 1GB shared per thread range must be 1GB aligned"
+        "a 1GB private per-thread range must be 1GB aligned"
     );
 
     let mem_layout = write_memory_layout(
@@ -440,7 +472,7 @@ fn test_metadata_gen_shared_thread_requires_1gb_alignment_for_large_range() {
         r#"{
             "MaxVcpus": 4,
             "TempMem": [
-                { "address": "0x40000000", "size": "0x10000000", "shared": true, "thread": true }
+                { "address": "0x40000000", "size": "0x10000000", "thread": true }
             ]
         }"#,
     );
@@ -457,13 +489,339 @@ fn test_metadata_gen_shared_thread_requires_1gb_alignment_for_large_range() {
         .status()
         .expect("failed to run td-shim-metadata-gen");
 
-    assert!(status.success(), "a 1GB aligned GPA is accepted");
+    assert!(
+        status.success(),
+        "a 1GB aligned private per-thread GPA is accepted"
+    );
+
+    let content = std::fs::read_to_string(&output_path).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&content).unwrap();
+    let sections = parsed["Sections"].as_array().unwrap();
+    assert_eq!(sections[2]["Attributes"], "0x8");
+    assert_eq!(sections[2]["MemoryAddress"], "0x40000000");
+
+    // Shared per-thread: 0x10000000 * 4 vCPUs = 1GB total, must be 1GB aligned + shared bit set.
+    let mem_layout = write_memory_layout(
+        output_dir.path(),
+        r#"{
+            "MaxVcpus": 4,
+            "TempMem": [
+                { "address": "0x800020200000", "size": "0x10000000", "shared": true, "thread": true }
+            ]
+        }"#,
+    );
+
+    let status = Command::new(bin_path())
+        .args([
+            "--layout",
+            layout.to_str().unwrap(),
+            "--memory-layout",
+            mem_layout.to_str().unwrap(),
+            "--out",
+            output_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("failed to run td-shim-metadata-gen");
+
+    assert!(
+        !status.success(),
+        "a 1GB shared per-thread range must be 1GB aligned"
+    );
+
+    let mem_layout = write_memory_layout(
+        output_dir.path(),
+        r#"{
+            "MaxVcpus": 4,
+            "TempMem": [
+                { "address": "0x800040000000", "size": "0x10000000", "shared": true, "thread": true }
+            ]
+        }"#,
+    );
+
+    let status = Command::new(bin_path())
+        .args([
+            "--layout",
+            layout.to_str().unwrap(),
+            "--memory-layout",
+            mem_layout.to_str().unwrap(),
+            "--out",
+            output_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("failed to run td-shim-metadata-gen");
+
+    assert!(
+        status.success(),
+        "a 1GB aligned shared per-thread GPA is accepted"
+    );
 
     let content = std::fs::read_to_string(&output_path).unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&content).unwrap();
     let sections = parsed["Sections"].as_array().unwrap();
     assert_eq!(sections[2]["Attributes"], "0xC");
-    assert_eq!(sections[2]["MemoryAddress"], "0x40000000");
+    assert_eq!(sections[2]["MemoryAddress"], "0x800040000000");
+}
+
+#[test]
+#[cfg(feature = "nrx-support")]
+fn test_metadata_gen_shared_requires_shared_gpa_bit() {
+    let output_dir = tempfile::tempdir().unwrap();
+    let output_path = output_dir.path().join("metadata_output.json");
+
+    let layout = write_layout(
+        output_dir.path(),
+        r#"{
+            "TempStack": "0x20000",
+            "TempHeap": "0x20000",
+            "Payload": "0x17000",
+            "Metadata": "0x1000",
+            "Ipl": "0x16000",
+            "ResetVector": "0x8000",
+            "ImageSize": "0x70000"
+        }"#,
+    );
+
+    // Global Shared without shared bit must fail.
+    let mem_layout = write_memory_layout(
+        output_dir.path(),
+        r#"{
+            "TempMem": [
+                { "address": "0x10000000", "size": "0x1000", "shared": true }
+            ]
+        }"#,
+    );
+    let status = Command::new(bin_path())
+        .args([
+            "--layout",
+            layout.to_str().unwrap(),
+            "--memory-layout",
+            mem_layout.to_str().unwrap(),
+            "--out",
+            output_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("failed to run td-shim-metadata-gen");
+    assert!(
+        !status.success(),
+        "Global Shared TempMem must have the shared GPA bit set"
+    );
+
+    // Per-Thread Shared without shared bit must fail even if 2MB aligned.
+    let mem_layout = write_memory_layout(
+        output_dir.path(),
+        r#"{
+            "TempMem": [
+                { "address": "0x10200000", "size": "0x1000", "shared": true, "thread": true }
+            ]
+        }"#,
+    );
+    let status = Command::new(bin_path())
+        .args([
+            "--layout",
+            layout.to_str().unwrap(),
+            "--memory-layout",
+            mem_layout.to_str().unwrap(),
+            "--out",
+            output_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("failed to run td-shim-metadata-gen");
+    assert!(
+        !status.success(),
+        "Per-Thread Shared TempMem must have the shared GPA bit set"
+    );
+
+    // 48-bit shared bit rejected when Gpaw is explicitly 52.
+    let mem_layout = write_memory_layout(
+        output_dir.path(),
+        r#"{
+            "Gpaw": 52,
+            "TempMem": [
+                { "address": "0x800010000000", "size": "0x1000", "shared": true }
+            ]
+        }"#,
+    );
+    let status = Command::new(bin_path())
+        .args([
+            "--layout",
+            layout.to_str().unwrap(),
+            "--memory-layout",
+            mem_layout.to_str().unwrap(),
+            "--out",
+            output_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("failed to run td-shim-metadata-gen");
+    assert!(
+        !status.success(),
+        "bit 47 is not the shared bit for Gpaw=52"
+    );
+
+    // 52-bit shared bit accepted when Gpaw is 52.
+    let mem_layout = write_memory_layout(
+        output_dir.path(),
+        r#"{
+            "Gpaw": 52,
+            "TempMem": [
+                { "address": "0x8000010000000", "size": "0x1000", "shared": true }
+            ]
+        }"#,
+    );
+    let status = Command::new(bin_path())
+        .args([
+            "--layout",
+            layout.to_str().unwrap(),
+            "--memory-layout",
+            mem_layout.to_str().unwrap(),
+            "--out",
+            output_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("failed to run td-shim-metadata-gen");
+    assert!(status.success(), "bit 51 is valid for Gpaw=52");
+}
+
+#[test]
+#[cfg(feature = "nrx-support")]
+fn test_metadata_gen_temp_mem_max_threads_512() {
+    let output_dir = tempfile::tempdir().unwrap();
+    let output_path = output_dir.path().join("metadata_output.json");
+
+    let layout = write_layout(
+        output_dir.path(),
+        r#"{
+            "TempStack": "0x20000",
+            "TempHeap": "0x20000",
+            "Payload": "0x17000",
+            "Metadata": "0x1000",
+            "Ipl": "0x16000",
+            "ResetVector": "0x8000",
+            "ImageSize": "0x70000"
+        }"#,
+    );
+
+    // 513 threads rejected for Per-Thread Private, Global Shared, and Per-Thread Shared.
+    for entry in [
+        r#"{ "address": "0x10200000", "size": "0x1000", "thread": true }"#,
+        r#"{ "address": "0x800010000000", "size": "0x1000", "shared": true }"#,
+        r#"{ "address": "0x800010200000", "size": "0x1000", "shared": true, "thread": true }"#,
+    ] {
+        let mem_layout = write_memory_layout(
+            output_dir.path(),
+            &format!(r#"{{ "MaxVcpus": 513, "TempMem": [ {entry} ] }}"#),
+        );
+        let status = Command::new(bin_path())
+            .args([
+                "--layout",
+                layout.to_str().unwrap(),
+                "--memory-layout",
+                mem_layout.to_str().unwrap(),
+                "--out",
+                output_path.to_str().unwrap(),
+            ])
+            .status()
+            .expect("failed to run td-shim-metadata-gen");
+        assert!(
+            !status.success(),
+            "MaxVcpus > 512 must be rejected for {}",
+            entry
+        );
+    }
+
+    // 512 threads accepted for all three restricted combinations.
+    let mem_layout = write_memory_layout(
+        output_dir.path(),
+        r#"{
+            "MaxVcpus": 512,
+            "TempMem": [
+                { "address": "0x10200000", "size": "0x1000", "thread": true },
+                { "address": "0x800010000000", "size": "0x1000", "shared": true },
+                { "address": "0x800010400000", "size": "0x1000", "shared": true, "thread": true }
+            ]
+        }"#,
+    );
+    let status = Command::new(bin_path())
+        .args([
+            "--layout",
+            layout.to_str().unwrap(),
+            "--memory-layout",
+            mem_layout.to_str().unwrap(),
+            "--out",
+            output_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("failed to run td-shim-metadata-gen");
+    assert!(status.success(), "MaxVcpus == 512 should be accepted");
+
+    // Global Private has no 512-thread restriction.
+    let mem_layout = write_memory_layout(
+        output_dir.path(),
+        r#"{
+            "MaxVcpus": 513,
+            "TempMem": [
+                { "address": "0x10000000", "size": "0x1000" }
+            ]
+        }"#,
+    );
+    let status = Command::new(bin_path())
+        .args([
+            "--layout",
+            layout.to_str().unwrap(),
+            "--memory-layout",
+            mem_layout.to_str().unwrap(),
+            "--out",
+            output_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("failed to run td-shim-metadata-gen");
+    assert!(
+        status.success(),
+        "Global Private TempMem is not restricted to 512 threads"
+    );
+}
+
+#[test]
+#[cfg(feature = "nrx-support")]
+fn test_metadata_gen_per_thread_range_overflow() {
+    let output_dir = tempfile::tempdir().unwrap();
+    let output_path = output_dir.path().join("metadata_output.json");
+
+    let layout = write_layout(
+        output_dir.path(),
+        r#"{
+            "TempStack": "0x20000",
+            "TempHeap": "0x20000",
+            "Payload": "0x17000",
+            "Metadata": "0x1000",
+            "Ipl": "0x16000",
+            "ResetVector": "0x8000",
+            "ImageSize": "0x70000"
+        }"#,
+    );
+
+    // 2^62 bytes for each of 8 threads does not fit in a u64 range.
+    let mem_layout = write_memory_layout(
+        output_dir.path(),
+        r#"{
+            "MaxVcpus": 8,
+            "TempMem": [
+                { "address": "0x40000000", "size": "0x4000000000000000", "thread": true }
+            ]
+        }"#,
+    );
+    let output = Command::new(bin_path())
+        .args([
+            "--layout",
+            layout.to_str().unwrap(),
+            "--memory-layout",
+            mem_layout.to_str().unwrap(),
+            "--out",
+            output_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to run td-shim-metadata-gen");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("overflows u64"));
 }
 
 #[test]

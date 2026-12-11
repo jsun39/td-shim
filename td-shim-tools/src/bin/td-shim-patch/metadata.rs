@@ -12,8 +12,11 @@ use std::path::PathBuf;
 use anyhow::Result;
 use scroll::Pwrite;
 use td_shim_interface::metadata::{
-    TdxMetadataSection, TDX_METADATA_ATTRIBUTES_TEMP_MEM_MASK, TDX_METADATA_DESCRIPTOR_LEN,
-    TDX_METADATA_SECTION_LEN, TDX_METADATA_SECTION_TYPE_TEMP_MEM,
+    TdxMetadataSection, TDX_METADATA_DESCRIPTOR_LEN, TDX_METADATA_SECTION_LEN,
+};
+#[cfg(feature = "nrx-support")]
+use td_shim_interface::metadata::{
+    TDX_METADATA_ATTRIBUTES_TEMP_MEM_MASK, TDX_METADATA_SECTION_TYPE_TEMP_MEM,
 };
 use td_shim_tools::image::{Image, ParsedMetadata};
 
@@ -47,16 +50,13 @@ fn patch_metadata(args: &Args) -> Result<()> {
 
     println!("  New signature: 0x{:08x}", args.signature);
 
-    // Clear the attribute bits the new consumer ignores. TempMem keeps SHARED and
-    // THREAD because they select the mapping of the section.
+    // Clear the attribute bits the new consumer ignores.
     let sections_start = desc_off + TDX_METADATA_DESCRIPTOR_LEN as usize;
+    #[cfg(feature = "nrx-support")]
     let mut preserved = 0;
     for (i, section) in metadata.sections.iter().enumerate() {
-        let attributes = if section.r#type == TDX_METADATA_SECTION_TYPE_TEMP_MEM {
-            section.attributes & TDX_METADATA_ATTRIBUTES_TEMP_MEM_MASK
-        } else {
-            0
-        };
+        let attributes = kept_attributes(section);
+        #[cfg(feature = "nrx-support")]
         if attributes != 0 {
             preserved += 1;
         }
@@ -69,10 +69,16 @@ fn patch_metadata(args: &Args) -> Result<()> {
             .map_err(|e| anyhow::anyhow!("failed to patch attributes for section {i}: {e}"))?;
     }
 
+    #[cfg(feature = "nrx-support")]
     println!(
         "  Cleared attributes for {} sections ({} TempMem section(s) kept SHARED/THREAD)",
         metadata.sections.len(),
         preserved
+    );
+    #[cfg(not(feature = "nrx-support"))]
+    println!(
+        "  Zeroed attributes for all {} sections",
+        metadata.sections.len()
     );
 
     image.write(&args.output)?;
@@ -81,11 +87,28 @@ fn patch_metadata(args: &Args) -> Result<()> {
     Ok(())
 }
 
+/// TempMem keeps SHARED and THREAD because they select the mapping of the section.
+#[cfg(feature = "nrx-support")]
+fn kept_attributes(section: &TdxMetadataSection) -> u32 {
+    if section.r#type == TDX_METADATA_SECTION_TYPE_TEMP_MEM {
+        section.attributes & TDX_METADATA_ATTRIBUTES_TEMP_MEM_MASK
+    } else {
+        0
+    }
+}
+
+#[cfg(not(feature = "nrx-support"))]
+fn kept_attributes(_section: &TdxMetadataSection) -> u32 {
+    0
+}
+
 fn show_help() {
     eprintln!("td-shim-patch tdx-metadata");
     eprintln!();
     eprintln!("Patches TDX metadata signature and clears the ignored section attributes.");
-    eprintln!("TempMem sections keep their SHARED and THREAD attributes.");
+    if cfg!(feature = "nrx-support") {
+        eprintln!("TempMem sections keep their SHARED and THREAD attributes.");
+    }
     eprintln!();
     eprintln!("Usage:");
     eprintln!("    --in <path>          Input firmware image (required).");

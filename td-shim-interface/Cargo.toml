@@ -21,3 +21,4 @@ log = "0.4.13"
 no-metadata-checks = []
 no-td-hob = []
 no-acpi-ccel = []
+nrx-support = []

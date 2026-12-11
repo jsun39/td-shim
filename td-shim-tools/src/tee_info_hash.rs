@@ -324,8 +324,9 @@ impl TdInfoStruct {
                 panic!("Invalid type value!\n");
             }
 
-            // A shared TempMem section is mapped in the shared EPT and is not measured.
-            if sec.is_shared() {
+            // Shared and per-thread TempMem sections are not measured.
+            #[cfg(feature = "nrx-support")]
+            if sec.is_shared() || sec.is_per_thread() {
                 continue;
             }
 

@@ -171,27 +171,36 @@ The TD Shim metadata can be located at (TD Shim end – 0x20) byte. It is a
 
 For NRX metadata consumers, bits 1:0 are ignored for all section types.
 
-When SHARED and THREAD are both set, the MemoryAddress must be 2MB aligned, or
-1GB aligned when the total range (MemoryDataSize * maximum vCPU count) reaches
-1GB.
+Bits 2 and 3 are only accepted when td-shim is built with the `nrx-support`
+feature; otherwise they are reserved and must be 0.
+
+`TempMem` attribute combinations and restrictions:
+
+| THREAD (bit 3) | SHARED (bit 2) | Memory Type | Restrictions |
+|:---|:---|:---|:---|
+| 0 | 0 | Global Private Memory | None (4K aligned GPA). |
+| 1 | 0 | Per-Thread Private Memory | GPA must be 2MB aligned, or 1GB aligned when `MemoryDataSize * num_threads >= 1GB`. Restricted to 512 threads. |
+| 0 | 1 | Global Shared Memory | GPA must be provided with the TDX shared bit set (bit 47 for 48-bit GPAW or bit 51 for 52-bit GPAW). Restricted to 512 threads. |
+| 1 | 1 | Per-Thread Shared Memory | GPA must be provided with the TDX shared bit set. GPA must be 2MB aligned, or 1GB aligned when `MemoryDataSize * num_threads >= 1GB`. Restricted to 512 threads. |
 
 Example of a TempMem section that sets both SHARED (bit 2) and THREAD (bit 3),
-i.e. Attributes = 0xC. The 0x100000 bytes are mapped as a shared GPA in the
-shared EPT, and are allocated once per thread:
+i.e. Attributes = 0xC, with 48-bit GPAW (shared bit 47 set). The 0x100000 bytes
+are mapped as a shared GPA in the shared EPT, and are allocated once per thread:
 
-| Field          | Value      |
-|:---------------|:-----------|
-| DataOffset     | 0x0        |
-| RawDataSize    | 0x0        |
-| MemoryAddress  | 0x12000000 |
-| MemoryDataSize | 0x100000   |
-| Type           | 3 (TempMem)|
-| Attributes     | 0xC        |
+| Field          | Value          |
+|:---------------|:---------------|
+| DataOffset     | 0x0            |
+| RawDataSize    | 0x0            |
+| MemoryAddress  | 0x800012000000 |
+| MemoryDataSize | 0x100000       |
+| Type           | 3 (TempMem)    |
+| Attributes     | 0xC            |
 
-The GPA is 2MB aligned as required for this combination. With 4 threads, the
-total allocated size is 0x100000 * 4 = 0x400000. Clearing bit 3
-(Attributes = 0x4) allocates a single global 0x100000 shared region, and
-clearing bit 2 (Attributes = 0x8) makes the per thread region private.
+The GPA has the shared bit set and is 2MB aligned as required for per-thread
+TempMem. With 4 threads, the total allocated size is 0x100000 * 4 = 0x400000.
+Clearing bit 3 (Attributes = 0x4) allocates a single global 0x100000 shared
+region, and clearing bit 2 (Attributes = 0x8, with a private 2MB-aligned GPA
+such as 0x12000000) makes the per-thread region private.
 
 **Table 1.1-4 TDVF_SECTION.Type definition**
 
@@ -218,8 +227,9 @@ Rules for the TDVF_SECTION:
    all required memory in PermMem section.
  * A TD-Shim may have zero, one or multiple TempMem. The RawDataSize of TempMem must be
    zero. For NRX metadata consumers, a TempMem section may set the SHARED and/or
-   the THREAD attribute. A shared TempMem region is not TD private memory and is
-   not reported as system memory by the TD-Shim.
+   the THREAD attribute. Such a region is used directly by NRX code: the TD-Shim
+   does not report it as system memory, and td-shim-tee-info-hash does not
+   include it in the MRTD calculation.
  * A TD-Shim may have zero, one or multiple PermMem section. The RawDataSize of
    PermMem must be zero. If a TD provides PermMem section, that means the TD
    will own the memory allocation. VMM shall allocate the permanent memory for

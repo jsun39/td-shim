@@ -35,6 +35,7 @@ const TDX_METADATA_GUID: [u8; 16] = [
 ];
 
 const TDX_METADATA_SIGNATURE: u32 = 0x46564454; // 'TDVF'
+#[cfg(feature = "nrx-support")]
 const TDX_METADATA_SECTION_TYPE_TEMP_MEM: u32 = 3;
 const TDX_METADATA_SECTION_TYPE_TD_INFO: u32 = 7;
 const TDX_METADATA_SECTION_TYPE_TD_PARAMS: u32 = 8;
@@ -194,6 +195,7 @@ fn test_patch_metadata_patches_signature_and_zeros_attributes() {
 }
 
 #[test]
+#[cfg(feature = "nrx-support")]
 fn test_patch_metadata_preserves_temp_mem_shared_and_thread() {
     let dir = tempfile::tempdir().unwrap();
     let input_path = dir.path().join("input.bin");
@@ -358,6 +360,68 @@ fn test_patch_params_invalid_json() {
         .expect("failed to run td-shim-patch td-params");
 
     assert!(!status.success(), "should fail on invalid JSON");
+}
+
+#[test]
+#[cfg(feature = "nrx-support")]
+fn test_patch_params_validates_temp_mem_restrictions() {
+    let dir = tempfile::tempdir().unwrap();
+    let input_path = dir.path().join("input.bin");
+    let output_path = dir.path().join("output.bin");
+    let json_path = dir.path().join("td_params.json");
+
+    let run_patch = |image: &[u8], json: serde_json::Value| -> bool {
+        std::fs::write(&input_path, image).unwrap();
+        std::fs::write(&json_path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+        Command::new(bin_path())
+            .args([
+                "td-params",
+                "--in",
+                input_path.to_str().unwrap(),
+                "--out",
+                output_path.to_str().unwrap(),
+                "--tdparams",
+                json_path.to_str().unwrap(),
+            ])
+            .status()
+            .expect("failed to run td-shim-patch td-params")
+            .success()
+    };
+
+    let make_temp_mem_image = |addr: u64, size: u64, attrs: u32| -> Vec<u8> {
+        let mut image = build_test_image();
+        let s0 = 3952 + 16;
+        image.pwrite_with(0u32, s0, scroll::LE).unwrap();
+        image.pwrite_with(0u32, s0 + 4, scroll::LE).unwrap();
+        image.pwrite_with(addr, s0 + 8, scroll::LE).unwrap();
+        image.pwrite_with(size, s0 + 16, scroll::LE).unwrap();
+        image
+            .pwrite_with(TDX_METADATA_SECTION_TYPE_TEMP_MEM, s0 + 24, scroll::LE)
+            .unwrap();
+        image.pwrite_with(attrs, s0 + 28, scroll::LE).unwrap();
+        image
+    };
+
+    // Per-Thread Private TempMem: 0x1000_0000 * 4 = 1GB requires 1GB alignment.
+    let img = make_temp_mem_image(0x2020_0000, 0x1000_0000, 0x8);
+    assert!(!run_patch(&img, serde_json::json!({ "maxvcpus": 4 })));
+    assert!(run_patch(&img, serde_json::json!({ "maxvcpus": 2 })));
+    assert!(!run_patch(&img, serde_json::json!({ "maxvcpus": 513 })));
+
+    // Global Shared TempMem with 48-bit shared bit: check GPAW and 512-thread limit.
+    let img = make_temp_mem_image(0x0000_8000_1000_0000, 0x1000, 0x4);
+    assert!(!run_patch(
+        &img,
+        serde_json::json!({ "maxvcpus": 8, "configflags": 1 })
+    ));
+    assert!(!run_patch(
+        &img,
+        serde_json::json!({ "maxvcpus": 513, "configflags": 0 })
+    ));
+    assert!(run_patch(
+        &img,
+        serde_json::json!({ "maxvcpus": 512, "configflags": 0 })
+    ));
 }
 
 // ============================================================

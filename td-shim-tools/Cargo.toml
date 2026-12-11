@@ -93,6 +93,7 @@ metadata-gen = ["anyhow", "serde_json", "serde"]
 patcher = ["anyhow", "serde_json", "serde", "hex"]
 exec-payload-section = []
 no-config = []
+nrx-support = ["td-shim-interface/nrx-support"]
 
 [dev-dependencies]
 tempfile = "3"

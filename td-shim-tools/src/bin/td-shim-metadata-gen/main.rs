@@ -12,9 +12,10 @@
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::path::PathBuf;
+#[cfg(feature = "nrx-support")]
 use td_shim_interface::metadata::{
-    temp_mem_shared_thread_alignment, TDX_METADATA_ATTRIBUTES_SHARED,
-    TDX_METADATA_ATTRIBUTES_THREAD,
+    temp_mem_shared_gpa_valid, temp_mem_thread_alignment, TDX_METADATA_ATTRIBUTES_SHARED,
+    TDX_METADATA_ATTRIBUTES_THREAD, TDX_METADATA_TEMP_MEM_MAX_THREADS,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -64,10 +65,19 @@ fn show_help() {
     println!("The tool reads the image layout JSON, computes section offsets, and emits");
     println!("metadata for BFV, TempMem, Payload, and optionally TdParams/TdInfo.");
     println!("When --memory-layout is provided, PermMem sections are included.");
-    println!("TempMem regions accept the optional boolean flags 'shared' (map the GPA in");
-    println!("the shared EPT) and 'thread' (allocate the GPA per thread).");
-    println!("A region setting both flags must be 2MB aligned, or 1GB aligned when");
-    println!("size * 'MaxVcpus' reaches 1GB. 'MaxVcpus' defaults to 1.");
+    #[cfg(feature = "nrx-support")]
+    {
+        println!("TempMem regions accept the optional boolean flags 'shared' (map the GPA in");
+        println!("the shared EPT; GPA must have the shared bit set) and 'thread' (allocate");
+        println!("the GPA per thread).");
+        println!("Any per-thread region (private or shared) must be 2MB aligned, or 1GB");
+        println!("aligned when size * 'MaxVcpus' reaches 1GB. Regions with 'shared' or");
+        println!(
+            "'thread' are restricted to {} threads ('MaxVcpus', default 1).",
+            TDX_METADATA_TEMP_MEM_MAX_THREADS
+        );
+        println!("Optional top-level 'Gpaw' (48 or 52) validates the exact shared GPA bit.");
+    }
 }
 
 /// Parse a hex string like "0x20000" into u32.
@@ -87,11 +97,14 @@ struct MemoryRegion {
     address: u64,
     size: u64,
     /// TempMem only: map the GPA as shared instead of private.
+    #[cfg(feature = "nrx-support")]
     shared: bool,
     /// TempMem only: allocate the GPA per thread instead of globally.
+    #[cfg(feature = "nrx-support")]
     thread: bool,
 }
 
+#[cfg(feature = "nrx-support")]
 impl MemoryRegion {
     fn temp_mem_attributes(&self) -> u32 {
         let mut attributes = 0;
@@ -109,6 +122,8 @@ impl MemoryRegion {
 struct MemoryLayoutConfig {
     perm_mem: Vec<MemoryRegion>,
     temp_mem: Vec<MemoryRegion>,
+    #[cfg(feature = "nrx-support")]
+    max_vcpus: u32,
 }
 
 /// Parse the memory layout JSON file.
@@ -129,6 +144,7 @@ fn parse_memory_layout(path: &PathBuf) -> Result<MemoryLayoutConfig> {
                     let size_str = entry["size"]
                         .as_str()
                         .with_context(|| format!("{key} entry missing 'size'"))?;
+                    #[cfg(feature = "nrx-support")]
                     let parse_flag = |name: &str| -> Result<bool> {
                         match entry.get(name) {
                             None => Ok(false),
@@ -146,7 +162,9 @@ fn parse_memory_layout(path: &PathBuf) -> Result<MemoryLayoutConfig> {
                     regions.push(MemoryRegion {
                         address: parse_hex_u64(addr_str)?,
                         size: parse_hex_u64(size_str)?,
+                        #[cfg(feature = "nrx-support")]
                         shared: parse_flag("shared")?,
+                        #[cfg(feature = "nrx-support")]
                         thread: parse_flag("thread")?,
                     });
                 }
@@ -156,34 +174,103 @@ fn parse_memory_layout(path: &PathBuf) -> Result<MemoryLayoutConfig> {
         }
     };
 
-    let max_vcpus = match json.get("MaxVcpus") {
-        None => 1,
-        Some(v) => v
-            .as_u64()
-            .filter(|n| *n > 0 && *n <= u32::MAX as u64)
-            .context("'MaxVcpus' must be a positive integer")? as u32,
-    };
-
     let temp_mem = parse_regions("TempMem")?;
-    for region in &temp_mem {
-        if region.shared && region.thread {
-            let alignment = temp_mem_shared_thread_alignment(region.size, max_vcpus);
-            if region.address % alignment != 0 {
+
+    #[cfg(feature = "nrx-support")]
+    let max_vcpus = {
+        let max_vcpus = match json.get("MaxVcpus") {
+            None => 1,
+            Some(v) => v
+                .as_u64()
+                .filter(|n| *n > 0 && *n <= u32::MAX as u64)
+                .context("'MaxVcpus' must be a positive integer")? as u32,
+        };
+
+        let gpaw = match json.get("Gpaw") {
+            None => None,
+            Some(v) => {
+                let bits = v
+                    .as_u64()
+                    .filter(|n| *n == 48 || *n == 52)
+                    .context("'Gpaw' must be 48 or 52")? as u8;
+                Some(bits)
+            }
+        };
+
+        for region in &temp_mem {
+            if (region.shared || region.thread) && max_vcpus > TDX_METADATA_TEMP_MEM_MAX_THREADS {
                 anyhow::bail!(
-                    "TempMem region 0x{:X} with 'shared' and 'thread' must be 0x{:X} aligned \
-                     (total size 0x{:X} for {} vCPUs)",
+                    "TempMem region 0x{:X} with 'shared' or 'thread' is restricted to {} threads \
+                     (got MaxVcpus={})",
                     region.address,
-                    alignment,
-                    region.size.saturating_mul(max_vcpus as u64),
+                    TDX_METADATA_TEMP_MEM_MAX_THREADS,
                     max_vcpus
                 );
             }
+
+            let total_size = if region.thread {
+                region
+                    .size
+                    .checked_mul(max_vcpus as u64)
+                    .filter(|total| region.address.checked_add(*total).is_some())
+                    .with_context(|| {
+                        format!(
+                            "TempMem region 0x{:X} with 'thread' overflows u64 across {} vCPUs",
+                            region.address, max_vcpus
+                        )
+                    })?
+            } else {
+                region.size
+            };
+
+            if region.shared {
+                if !temp_mem_shared_gpa_valid(region.address, total_size, gpaw) {
+                    anyhow::bail!(
+                        "TempMem region 0x{:X} with 'shared' must have the TDX shared GPA bit set \
+                         (bit 47 for 48-bit GPAW or bit 51 for 52-bit GPAW)",
+                        region.address
+                    );
+                }
+            } else if let Some(bits) = gpaw {
+                let shared_bit = 1u64 << (bits - 1);
+                if region.address >= shared_bit
+                    || region
+                        .address
+                        .checked_add(total_size)
+                        .is_none_or(|end| end > shared_bit)
+                {
+                    anyhow::bail!(
+                        "Private TempMem region 0x{:X} (size 0x{:X}) must not set the shared GPA \
+                         bit for {bits}-bit GPAW",
+                        region.address,
+                        total_size
+                    );
+                }
+            }
+
+            if region.thread {
+                let alignment = temp_mem_thread_alignment(region.size, max_vcpus);
+                if region.address % alignment != 0 {
+                    anyhow::bail!(
+                        "TempMem region 0x{:X} with 'thread' must be 0x{:X} aligned \
+                         (total size 0x{:X} for {} vCPUs)",
+                        region.address,
+                        alignment,
+                        total_size,
+                        max_vcpus
+                    );
+                }
+            }
         }
-    }
+
+        max_vcpus
+    };
 
     Ok(MemoryLayoutConfig {
         perm_mem: parse_regions("PermMem")?,
         temp_mem,
+        #[cfg(feature = "nrx-support")]
+        max_vcpus,
     })
 }
 
@@ -304,9 +391,13 @@ fn generate_from_layout(
     // Additional TempMem regions from memory layout
     for region in &memory_layout.temp_mem {
         if region.size > 0 {
+            #[cfg(feature = "nrx-support")]
+            let attributes = format!("0x{:X}", region.temp_mem_attributes());
+            #[cfg(not(feature = "nrx-support"))]
+            let attributes = "0x0".to_string();
             sections.push(SectionConfig {
                 r#type: "TempMem".to_string(),
-                attributes: format!("0x{:X}", region.temp_mem_attributes()),
+                attributes,
                 data_offset: "0x0".to_string(),
                 raw_data_size: "0x0".to_string(),
                 memory_address: format!("0x{:X}", region.address),
@@ -359,7 +450,11 @@ fn generate_from_layout(
     }
 
     // Validate no memory region overlaps
-    check_memory_overlaps(&sections)?;
+    check_memory_overlaps(
+        &sections,
+        #[cfg(feature = "nrx-support")]
+        memory_layout.max_vcpus,
+    )?;
 
     let output_data = MetadataOutput { sections };
     let json = serde_json::to_string_pretty(&output_data)?;
@@ -371,7 +466,10 @@ fn generate_from_layout(
 }
 
 /// Check that no two sections with non-zero memory ranges overlap.
-fn check_memory_overlaps(sections: &[SectionConfig]) -> Result<()> {
+fn check_memory_overlaps(
+    sections: &[SectionConfig],
+    #[cfg(feature = "nrx-support")] max_vcpus: u32,
+) -> Result<()> {
     let ranges: Vec<(&str, u64, u64)> = sections
         .iter()
         .filter_map(|s| {
@@ -380,6 +478,14 @@ fn check_memory_overlaps(sections: &[SectionConfig]) -> Result<()> {
             if size == 0 {
                 return None;
             }
+            #[cfg(feature = "nrx-support")]
+            let size = if s.r#type == "TempMem"
+                && (parse_hex(&s.attributes).unwrap_or(0) & TDX_METADATA_ATTRIBUTES_THREAD) != 0
+            {
+                size.saturating_mul(max_vcpus as u64)
+            } else {
+                size
+            };
             Some((s.r#type.as_str(), addr, size))
         })
         .collect();
@@ -388,8 +494,8 @@ fn check_memory_overlaps(sections: &[SectionConfig]) -> Result<()> {
         for j in (i + 1)..ranges.len() {
             let (name_a, start_a, size_a) = ranges[i];
             let (name_b, start_b, size_b) = ranges[j];
-            let end_a = start_a + size_a;
-            let end_b = start_b + size_b;
+            let end_a = start_a.saturating_add(size_a);
+            let end_b = start_b.saturating_add(size_b);
             if start_a < end_b && start_b < end_a {
                 anyhow::bail!(
                     "memory overlap: {name_a} [0x{start_a:X}..0x{end_a:X}) overlaps \
@@ -487,6 +593,8 @@ fn main() {
             MemoryLayoutConfig {
                 perm_mem: Vec::new(),
                 temp_mem: Vec::new(),
+                #[cfg(feature = "nrx-support")]
+                max_vcpus: 1,
             }
         };
         if let Err(e) = generate_from_layout(&args.layout, &mem_config, &args.output) {

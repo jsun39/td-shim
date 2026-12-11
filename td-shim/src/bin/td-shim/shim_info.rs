@@ -238,9 +238,9 @@ impl<'a> BootTimeDynamic<'a> {
                 | TDX_METADATA_SECTION_TYPE_PERM_MEM
                 | TDX_METADATA_SECTION_TYPE_PAYLOAD
                 | TDX_METADATA_SECTION_TYPE_PAYLOAD_PARAM => {
-                    // A shared TempMem region is mapped in the shared EPT and is not
-                    // part of the TD private memory.
-                    if section.is_shared() {
+                    // Shared or per-thread TempMem is for NRX code only, not system memory.
+                    #[cfg(feature = "nrx-support")]
+                    if section.is_shared() || section.is_per_thread() {
                         continue;
                     }
 
